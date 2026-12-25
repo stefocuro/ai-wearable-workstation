@@ -1,0 +1,12 @@
+{
+  "name": "prompter-rokid-aiui",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Teleprompter client for Rokid Glasses as an AIUI agent",
+  "type": "module",
+  "main": "app.js",
+  "scripts": {
+    "test": "node --test"
+  },
+  "dependencies": {}
+}

@@ -25,7 +25,7 @@ Early. Nothing here has run on glasses yet.
 | `core/` script model and cursor | Works, 7 tests |
 | `server/` HTTP + live events | Works, tested locally |
 | `watch/` Apple Watch controller | Source only, not built |
-| `glasses/` glasses client | Not started, no unit yet |
+| `glasses/rokid-aiui/` Rokid Glasses client | Written against the official AIUI docs, 44 tests on a laptop, never run on glasses |
 | Voice terminal, assistant adapters (Claude + MCP first) | Not started |
 | POV camera filing | Not started |
 
@@ -84,4 +84,4 @@ MIT. See [LICENSE](LICENSE).
 
 Gafas con pantalla como teleprompter manos libres y como terminal de voz de **tu propia IA** (Claude, ChatGPT, Gemini, Grok o un modelo local), controladas desde un Apple Watch. Código abierto, en tu propio servidor, sin depender del asistente que traen las gafas de fábrica.
 
-Está empezando: el modelo de guion y el servidor funcionan y están probados; el mando del reloj es solo código fuente y el cliente de las gafas no está empezado porque aún no hay unidad. Todo lo que se mida en las gafas se publicará aquí, con números y con los fallos.
+Está empezando: el modelo de guion y el servidor funcionan y están probados; el mando del reloj es solo código fuente y el cliente para Rokid está escrito y probado en un portátil, pero nunca ha corrido en unas gafas porque aún no hay unidad. Todo lo que se mida en las gafas se publicará aquí, con números y con los fallos.

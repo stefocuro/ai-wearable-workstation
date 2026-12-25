@@ -1,0 +1,6 @@
+# Server address and token for `aix launch-page --params-file`
+*.local.json
+# AIX CLI output
+*.aix
+.aix/
+node_modules/
