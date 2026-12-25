@@ -2,6 +2,10 @@
 
 Smart glasses as a hands-free teleprompter and as a voice terminal for **your own AI** — Claude, ChatGPT, Gemini, Grok or a local model — controlled from an Apple Watch. Open source, self-hosted, not tied to the assistant the glasses ship with.
 
+![Real server on the left, simulated lens on the right](docs/demo.gif)
+
+*Real server and real `curl` commands; the lens is a browser simulation ([`sim/`](sim/)), not a capture from glasses. I don't have the glasses yet.*
+
 ![Architecture](docs/architecture.png)
 
 ## Why
@@ -23,7 +27,8 @@ Early. Nothing here has run on glasses yet.
 | Part | Status |
 |---|---|
 | `core/` script model and cursor | Works, 7 tests |
-| `server/` HTTP + live events | Works, tested locally |
+| `server/` HTTP + live events | Works, 6 tests |
+| `sim/` simulated lens in a browser | Works; a simulation, not glasses |
 | `watch/` Apple Watch controller | Source only, not built |
 | `glasses/rokid-aiui/` Rokid Glasses client | Written against the official AIUI docs, 44 tests on a laptop, never run on glasses |
 | Voice terminal, assistant adapters (Claude + MCP first) | Not started |
@@ -37,6 +42,7 @@ Python 3.10+, no dependencies.
 
 ```bash
 python3 -m unittest discover -s core
+python3 -m unittest discover -s server
 ```
 
 ```bash
@@ -56,10 +62,13 @@ curl -X POST -H "Authorization: Bearer $PROMPTER_TOKEN" http://127.0.0.1:8765/cm
 
 The first terminal prints the new section each time a command arrives. That stream is what the glasses will draw. Details in [docs/protocol.md](docs/protocol.md).
 
+To see it drawn, open <http://127.0.0.1:8765/sim>, paste the token and press Connect. It is a browser simulation of a 480×640 green display, labelled as such on the page; arrow keys and `R` send `next`, `back` and `repeat`. See [sim/README.md](sim/README.md).
+
 ## Layout
 
 - `core/` — a shoot is one client, one day, several videos; each video is a list of sections (hook, body, cta). `Prompter` moves a cursor through them.
 - `server/` — one process, standard library only. Commands in over HTTP, state out over Server-Sent Events, one bearer token. Meant for a private network.
+- `sim/` — one HTML page that draws the live state as a simulated lens, served by the server at `/sim`.
 - `watch/` — SwiftUI controller: Next (also Double Tap), Back, Repeat, crown to change video.
 - `glasses/` — what the glasses client has to do and in what order it will be built.
 - `docs/` — architecture diagram and protocol.

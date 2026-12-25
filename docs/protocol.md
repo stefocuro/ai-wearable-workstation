@@ -7,8 +7,11 @@ Plain HTTP, JSON, one bearer token. Meant to run on a private network (Tailscale
 | `GET /state` | Current state |
 | `POST /cmd/<command>` | Applies `next`, `back`, `repeat`, `first`, `next_video` or `prev_video`; returns the new state |
 | `GET /events` | Server-Sent Events: a `state` event on connect and after every command; a comment line every 15 s as keepalive |
+| `GET /sim` | The simulated lens page (`sim/lens.html`). Static, no token needed, contains no data |
 
-Errors: `401` without the token, `400` for an unknown command, `404` otherwise.
+Errors: `401` without the token (every route except `/sim`), `400` for an unknown command, `404` otherwise.
+
+The server sends no CORS headers: a browser page can only use it when the server itself served the page, as `/sim` does.
 
 State:
 

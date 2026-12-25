@@ -3,9 +3,10 @@
     GET  /state           current section as JSON
     POST /cmd/<command>   next | back | repeat | first | next_video | prev_video
     GET  /events          Server-Sent Events: one `state` event now and one after every command
+    GET  /sim             the simulated lens page (sim/lens.html); static, no token, holds no data
 
 The watch (or anything else) sends commands; the glasses listen on /events and draw the text.
-Every request needs `Authorization: Bearer $PROMPTER_TOKEN`. It binds to 127.0.0.1 unless
+Every request except /sim needs `Authorization: Bearer $PROMPTER_TOKEN`. It binds to 127.0.0.1 unless
 PROMPTER_HOST says otherwise (for example the machine's Tailscale address).
 
     PROMPTER_TOKEN=... python3 server/server.py core/sample-shoot.json
@@ -25,6 +26,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "core"))
 from prompter import COMMANDS, Prompter, Shoot  # noqa: E402
 
 KEEPALIVE_SECONDS = 15
+SIM_PAGE = Path(__file__).resolve().parent.parent / "sim" / "lens.html"
+# The page is self-contained and may only talk back to the server that served it.
+SIM_CSP = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'"
 
 
 class Hub:
@@ -77,7 +81,24 @@ def make_handler(hub: Hub, token: str):
             self.end_headers()
             self.wfile.write(data)
 
+        def _sim(self) -> None:
+            try:
+                data = SIM_PAGE.read_bytes()
+            except OSError:
+                return self._json(404, {"error": "not found"})
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Content-Security-Policy", SIM_CSP)
+            self.end_headers()
+            self.wfile.write(data)
+
         def do_GET(self) -> None:
+            if self.path in ("/sim", "/sim/"):  # exact match: a query string (e.g. ?token=) is a 401
+                return self._sim()
             if not self._authorized():
                 return self._json(401, {"error": "unauthorized"})
             if self.path == "/state":

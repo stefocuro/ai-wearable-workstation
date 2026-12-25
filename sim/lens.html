@@ -1,0 +1,239 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Simulated lens — AI Wearable Workstation</title>
+<style>
+  :root { --green: #2ee56b; --dim: #1c8c42; --bg: #0b0d0c; --panel: #131715; --line: #26302a; --text: #d9e2dc; --muted: #8a968e; --warn: #ffb347; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  main { max-width: 560px; margin: 0 auto; padding: 16px 16px 28px; display: flex; flex-direction: column; align-items: center; gap: 12px; }
+  h1 { font-size: 15px; font-weight: 600; margin: 0; align-self: flex-start; }
+  form { display: flex; gap: 8px; width: 100%; }
+  input { flex: 1; min-width: 0; background: var(--panel); border: 1px solid var(--line); color: var(--text); padding: 8px 10px; font: inherit; border-radius: 4px; }
+  button { background: var(--panel); border: 1px solid var(--line); color: var(--text); padding: 8px 12px; font: inherit; border-radius: 4px; cursor: pointer; }
+  button:hover, button:focus-visible, input:focus-visible { border-color: var(--green); outline: none; }
+  #status { width: 100%; color: var(--muted); min-height: 2.8em; }
+  #status[data-state="live"] { color: var(--green); }
+  #status[data-state="error"], #status[data-state="retry"] { color: var(--warn); }
+  #simlabel { width: 480px; max-width: 100%; margin: 0; padding: 8px 10px; background: #000; color: var(--warn); border: 1px solid var(--warn); font-weight: 700; font-size: 11.5px; text-align: center; white-space: nowrap; overflow: hidden; }
+  #frame { width: 480px; max-width: 100%; border: 1px solid var(--line); background: #000; line-height: 0; }
+  canvas { width: 100%; height: auto; display: block; }
+  #keys { display: flex; flex-wrap: wrap; gap: 6px; justify-content: center; width: 100%; }
+  #keys button { font-size: 12px; padding: 6px 9px; color: var(--muted); }
+  kbd { color: var(--text); }
+  .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  footer { color: var(--muted); font-size: 12px; text-align: center; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Simulated lens · live from <code>GET /events</code></h1>
+
+  <form id="connect" autocomplete="off">
+    <label class="sr" for="token">Server token</label>
+    <input id="token" type="password" placeholder="PROMPTER_TOKEN" autocomplete="off" spellcheck="false" required>
+    <button type="submit">Connect</button>
+    <button type="button" id="disconnect" hidden>Disconnect</button>
+  </form>
+  <div id="status" role="status" data-state="idle">Not connected. Paste the server token; it stays in memory only.</div>
+
+  <!-- Always visible, outside the lens rectangle, so it is in every screenshot of this page. -->
+  <p id="simlabel">SIMULATION — browser render at 480×640. Not captured from glasses.</p>
+
+  <div id="frame"><canvas id="lens" width="480" height="640" aria-describedby="mirror"></canvas></div>
+
+  <!-- Text mirror of what the canvas shows, for screen readers and automated checks. -->
+  <div id="mirror" class="sr" aria-live="polite">
+    <span id="m-video"></span> <span id="m-section"></span> <span id="m-label"></span> <span id="m-text"></span>
+  </div>
+
+  <div id="keys">
+    <button type="button" data-cmd="back"><kbd>←</kbd> back</button>
+    <button type="button" data-cmd="next"><kbd>→</kbd> next</button>
+    <button type="button" data-cmd="repeat"><kbd>R</kbd> repeat</button>
+    <button type="button" data-cmd="prev_video"><kbd>[</kbd> prev video</button>
+    <button type="button" data-cmd="next_video"><kbd>]</kbd> next video</button>
+    <button type="button" data-cmd="first"><kbd>Home</kbd> first</button>
+  </div>
+  <footer>Keys send <code>POST /cmd/…</code> to the same server, so you can test without a watch.</footer>
+</main>
+
+<script>
+(() => {
+  'use strict';
+  const GREEN = '#2ee56b', DIM = '#1c8c42', W = 480, H = 640, PAD = 28;
+  const STALL_MS = 40000;           // server sends a keepalive every 15 s
+  const KEYS = { ArrowRight: 'next', ArrowDown: 'next', ArrowLeft: 'back', ArrowUp: 'back', r: 'repeat', R: 'repeat', ']': 'next_video', '[': 'prev_video', Home: 'first' };
+
+  const $ = (id) => document.getElementById(id);
+  const ctx = $('lens').getContext('2d');
+  const FONT = 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+
+  let token = '';                   // memory only: never in the URL, storage or a cookie
+  let abort = null, retryTimer = null, stallTimer = null, attempt = 0, state = null, live = false;
+
+  function setStatus(kind, text) { $('status').dataset.state = kind; $('status').textContent = text; }
+
+  // ---- drawing -----------------------------------------------------------------------------
+  function wrap(text, size, maxWidth) {
+    ctx.font = `600 ${size}px ${FONT}`;
+    const lines = []; let line = '';
+    for (const word of text.split(/\s+/).filter(Boolean)) {
+      const candidate = line ? line + ' ' + word : word;
+      if (line && ctx.measureText(candidate).width > maxWidth) { lines.push(line); line = word; }
+      else line = candidate;
+    }
+    if (line) lines.push(line);
+    return lines;
+  }
+
+  function fit(text, maxWidth, maxHeight) {
+    for (let size = 40; size >= 16; size -= 2) {
+      const lines = wrap(text, size, maxWidth), lh = Math.round(size * 1.3);
+      const widest = Math.max(0, ...lines.map((l) => ctx.measureText(l).width));
+      if (lines.length * lh <= maxHeight && widest <= maxWidth) return { size, lines, lh };
+    }
+    const size = 16, lh = 21, lines = wrap(text, size, maxWidth), max = Math.floor(maxHeight / lh);
+    if (lines.length > max) { lines.length = max; lines[max - 1] = lines[max - 1].replace(/.{0,2}$/, '…'); }
+    return { size, lines, lh };
+  }
+
+  function ellipsize(text, maxWidth) {
+    if (ctx.measureText(text).width <= maxWidth) return text;
+    while (text.length > 1 && ctx.measureText(text + '…').width > maxWidth) text = text.slice(0, -1);
+    return text.trimEnd() + '…';
+  }
+
+  function draw() {
+    ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H);
+    ctx.textBaseline = 'top'; ctx.shadowColor = GREEN;
+    if (!state) {
+      ctx.shadowBlur = 0; ctx.fillStyle = DIM; ctx.font = `500 18px ${FONT}`; ctx.textAlign = 'center';
+      ctx.fillText(token ? 'WAITING FOR SERVER' : 'NO SIGNAL', W / 2, H / 2 - 9);
+      ctx.textAlign = 'left';
+      return;
+    }
+    const { video, section, repeats, at_end: atEnd } = state;
+    const color = live ? GREEN : DIM;   // dim = stale: the last state before the link dropped
+
+    // top: section label + section counter
+    ctx.shadowBlur = live ? 6 : 0; ctx.fillStyle = color; ctx.textAlign = 'left';
+    ctx.font = `700 26px ${FONT}`;
+    ctx.fillText(ellipsize(section.label.toUpperCase(), W - PAD * 2 - 80), PAD, PAD);
+    ctx.textAlign = 'right'; ctx.font = `500 20px ${FONT}`;
+    ctx.fillText(`${section.index}/${section.of}`, W - PAD, PAD + 4);
+    ctx.textAlign = 'left';
+    ctx.shadowBlur = 0; ctx.fillRect(PAD, PAD + 42, W - PAD * 2, 2);
+
+    // middle: the line to say
+    const top = PAD + 66, bottom = H - PAD - 74;
+    const { size, lines, lh } = fit(section.text, W - PAD * 2, bottom - top);
+    ctx.font = `600 ${size}px ${FONT}`; ctx.shadowBlur = live ? 8 : 0;
+    lines.forEach((l, i) => ctx.fillText(l, PAD, top + i * lh));
+
+    // bottom: video counter, title, flags
+    ctx.shadowBlur = 0; ctx.fillStyle = DIM; ctx.fillRect(PAD, H - PAD - 58, W - PAD * 2, 1);
+    ctx.fillStyle = color; ctx.font = `500 18px ${FONT}`;
+    ctx.fillText(`VIDEO ${video.index}/${video.of}`, PAD, H - PAD - 46);
+    const flags = [repeats ? `REPEAT ×${repeats}` : '', atEnd ? 'END' : '', live ? '' : 'OFFLINE'].filter(Boolean).join(' · ');
+    ctx.textAlign = 'right'; ctx.fillText(flags, W - PAD, H - PAD - 46); ctx.textAlign = 'left';
+    ctx.fillStyle = DIM; ctx.font = `500 16px ${FONT}`;
+    ctx.fillText(ellipsize(video.title, W - PAD * 2), PAD, H - PAD - 20);
+  }
+
+  function show(next) {
+    state = next;
+    $('m-video').textContent = `Video ${next.video.index}/${next.video.of}: ${next.video.title}.`;
+    $('m-section').textContent = `Section ${next.section.index}/${next.section.of}.`;
+    $('m-label').textContent = `${next.section.label}:`;
+    $('m-text').textContent = next.section.text;
+    draw();
+  }
+
+  // ---- live events: fetch + stream reader, because EventSource cannot send the token header ---
+  function armStall() {
+    clearTimeout(stallTimer);
+    stallTimer = setTimeout(() => { if (abort) abort.abort(); }, STALL_MS);
+  }
+
+  async function listen() {
+    clearTimeout(retryTimer);
+    const mine = abort = new AbortController();
+    let fatal = false;
+    try {
+      const res = await fetch('/events', { headers: { Authorization: `Bearer ${token}` }, cache: 'no-store', signal: mine.signal });
+      if (res.status === 401) { fatal = true; throw new Error('wrong token'); }
+      if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
+      attempt = 0; live = true; setStatus('live', 'Live.'); armStall();
+      const reader = res.body.getReader(), decoder = new TextDecoder();
+      let buffer = '';
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        armStall();
+        buffer += decoder.decode(value, { stream: true }).replace(/\r\n?/g, '\n');
+        let cut;
+        while ((cut = buffer.indexOf('\n\n')) >= 0) {
+          const block = buffer.slice(0, cut); buffer = buffer.slice(cut + 2);
+          let event = 'message'; const data = [];
+          for (const line of block.split('\n')) {
+            if (line.startsWith('event:')) event = line.slice(6).trim();
+            else if (line.startsWith('data:')) data.push(line.slice(5).replace(/^ /, ''));
+          }
+          if (event === 'state' && data.length) {
+            try { show(JSON.parse(data.join('\n'))); } catch { /* ignore a malformed event */ }
+          }
+        }
+      }
+      throw new Error('stream closed');
+    } catch (err) {
+      clearTimeout(stallTimer);
+      if (abort !== mine) return;           // superseded by a newer connection or a disconnect
+      abort = null; live = false; draw();
+      if (fatal) { token = ''; state = null; draw(); toggle(false); return setStatus('error', 'Unauthorized: wrong token.'); }
+      const wait = Math.min(8000, 500 * 2 ** attempt++);
+      setStatus('retry', `Connection lost (${err.message}). Reconnecting in ${(wait / 1000).toFixed(1)} s…`);
+      retryTimer = setTimeout(listen, wait);
+    }
+  }
+
+  async function send(command) {
+    if (!token) return setStatus('error', 'Connect first.');
+    try {
+      const res = await fetch(`/cmd/${command}`, { method: 'POST', headers: { Authorization: `Bearer ${token}` } });
+      if (!res.ok) setStatus('error', `Command ${command} failed: HTTP ${res.status}.`);
+    } catch { setStatus('retry', `Command ${command} not sent: server unreachable.`); }
+  }
+
+  function toggle(connected) { $('disconnect').hidden = !connected; $('token').hidden = connected; $('connect').querySelector('[type=submit]').hidden = connected; }
+
+  function disconnect() {
+    clearTimeout(retryTimer); clearTimeout(stallTimer);
+    const old = abort; abort = null; if (old) old.abort();
+    token = ''; state = null; live = false; attempt = 0;
+    for (const id of ['m-video', 'm-section', 'm-label', 'm-text']) $(id).textContent = '';
+    toggle(false); draw(); setStatus('idle', 'Disconnected. Token forgotten.');
+  }
+
+  $('connect').addEventListener('submit', (e) => {
+    e.preventDefault();
+    const value = $('token').value.trim();
+    if (!value) return;
+    token = value; $('token').value = '';   // keep it out of the DOM once read
+    toggle(true); attempt = 0; setStatus('retry', 'Connecting…'); draw(); listen();
+  });
+  $('disconnect').addEventListener('click', disconnect);
+  $('keys').addEventListener('click', (e) => { const b = e.target.closest('button[data-cmd]'); if (b) { send(b.dataset.cmd); b.blur(); } });
+  document.addEventListener('keydown', (e) => {
+    if (e.target === $('token') || e.metaKey || e.ctrlKey || e.altKey) return;
+    const command = KEYS[e.key];
+    if (command) { e.preventDefault(); send(command); }
+  });
+
+  draw();
+})();
+</script>
+</body>
+</html>
