@@ -1,0 +1,24 @@
+{
+  "client": "demo-restaurant",
+  "date": "2027-01-12",
+  "videos": [
+    {
+      "title": "The dish nobody orders",
+      "sections": [
+        {"kind": "hook", "label": "Hook 1", "text": "This is the dish nobody orders, and it is the best one we make."},
+        {"kind": "hook", "label": "Hook 2", "text": "Nine out of ten people skip this line of the menu."},
+        {"kind": "hook", "label": "Hook 3", "text": "If you only try one thing here, do not pick what everyone picks."},
+        {"kind": "body", "label": "Body", "text": "It takes four hours to cook. We start it before we open. By two o'clock it is gone."},
+        {"kind": "cta", "label": "CTA", "text": "Come before two. Tell us you saw this."}
+      ]
+    },
+    {
+      "title": "Behind the counter",
+      "sections": [
+        {"kind": "hook", "label": "Hook 1", "text": "What you never see from your table."},
+        {"kind": "body", "label": "Body", "text": "Six in the morning. The first delivery. This is where the day is decided."},
+        {"kind": "cta", "label": "CTA", "text": "Follow to see tomorrow's prep."}
+      ]
+    }
+  ]
+}
