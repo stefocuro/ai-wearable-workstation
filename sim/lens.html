@@ -64,7 +64,7 @@
 (() => {
   'use strict';
   const GREEN = '#2ee56b', DIM = '#1c8c42', W = 480, H = 640, PAD = 28;
-  const STALL_MS = 40000;           // server sends a keepalive every 15 s
+  const STALL_MS = 40000;           // server repeats the state every 15 s as a heartbeat
   const KEYS = { ArrowRight: 'next', ArrowDown: 'next', ArrowLeft: 'back', ArrowUp: 'back', r: 'repeat', R: 'repeat', ']': 'next_video', '[': 'prev_video', Home: 'first' };
 
   const $ = (id) => document.getElementById(id);
@@ -77,27 +77,17 @@
   function setStatus(kind, text) { $('status').dataset.state = kind; $('status').textContent = text; }
 
   // ---- drawing -----------------------------------------------------------------------------
-  function wrap(text, size, maxWidth) {
-    ctx.font = `600 ${size}px ${FONT}`;
-    const lines = []; let line = '';
-    for (const word of text.split(/\s+/).filter(Boolean)) {
-      const candidate = line ? line + ' ' + word : word;
-      if (line && ctx.measureText(candidate).width > maxWidth) { lines.push(line); line = word; }
-      else line = candidate;
-    }
-    if (line) lines.push(line);
-    return lines;
-  }
-
-  function fit(text, maxWidth, maxHeight) {
-    for (let size = 40; size >= 16; size -= 2) {
-      const lines = wrap(text, size, maxWidth), lh = Math.round(size * 1.3);
+  // The server cuts the pages (state.page.lines); this page draws those lines as they are, never
+  // re-wraps or trims them. 26 px is the text size of the Rokid client (glasses/rokid-aiui); it only
+  // goes smaller when the server was started with a page too large to fit at that size.
+  function fit(lines, maxWidth, maxHeight) {
+    for (let size = 26; size > 6; size -= 1) {
+      const lh = Math.round(size * 1.3);
+      ctx.font = `600 ${size}px ${FONT}`;
       const widest = Math.max(0, ...lines.map((l) => ctx.measureText(l).width));
-      if (lines.length * lh <= maxHeight && widest <= maxWidth) return { size, lines, lh };
+      if (lines.length * lh <= maxHeight && widest <= maxWidth) return { size, lh };
     }
-    const size = 16, lh = 21, lines = wrap(text, size, maxWidth), max = Math.floor(maxHeight / lh);
-    if (lines.length > max) { lines.length = max; lines[max - 1] = lines[max - 1].replace(/.{0,2}$/, '…'); }
-    return { size, lines, lh };
+    return { size: 6, lh: 8 };
   }
 
   function ellipsize(text, maxWidth) {
@@ -115,7 +105,7 @@
       ctx.textAlign = 'left';
       return;
     }
-    const { video, section, repeats, at_end: atEnd } = state;
+    const { video, section, page, repeats, at_end: atEnd } = state;
     const color = live ? GREEN : DIM;   // dim = stale: the last state before the link dropped
 
     // top: section label + section counter
@@ -127,17 +117,17 @@
     ctx.textAlign = 'left';
     ctx.shadowBlur = 0; ctx.fillRect(PAD, PAD + 42, W - PAD * 2, 2);
 
-    // middle: the line to say
+    // middle: the current page of the section, line by line as the server cut it
     const top = PAD + 66, bottom = H - PAD - 74;
-    const { size, lines, lh } = fit(section.text, W - PAD * 2, bottom - top);
+    const { size, lh } = fit(page.lines, W - PAD * 2, bottom - top);
     ctx.font = `600 ${size}px ${FONT}`; ctx.shadowBlur = live ? 8 : 0;
-    lines.forEach((l, i) => ctx.fillText(l, PAD, top + i * lh));
+    page.lines.forEach((l, i) => ctx.fillText(l, PAD, top + i * lh));
 
     // bottom: video counter, title, flags
     ctx.shadowBlur = 0; ctx.fillStyle = DIM; ctx.fillRect(PAD, H - PAD - 58, W - PAD * 2, 1);
     ctx.fillStyle = color; ctx.font = `500 18px ${FONT}`;
     ctx.fillText(`VIDEO ${video.index}/${video.of}`, PAD, H - PAD - 46);
-    const flags = [repeats ? `REPEAT ×${repeats}` : '', atEnd ? 'END' : '', live ? '' : 'OFFLINE'].filter(Boolean).join(' · ');
+    const flags = [page.of > 1 ? `PAGE ${page.index}/${page.of}` : '', repeats ? `REPEAT ×${repeats}` : '', atEnd ? 'END' : '', live ? '' : 'OFFLINE'].filter(Boolean).join(' · ');
     ctx.textAlign = 'right'; ctx.fillText(flags, W - PAD, H - PAD - 46); ctx.textAlign = 'left';
     ctx.fillStyle = DIM; ctx.font = `500 16px ${FONT}`;
     ctx.fillText(ellipsize(video.title, W - PAD * 2), PAD, H - PAD - 20);
@@ -146,9 +136,9 @@
   function show(next) {
     state = next;
     $('m-video').textContent = `Video ${next.video.index}/${next.video.of}: ${next.video.title}.`;
-    $('m-section').textContent = `Section ${next.section.index}/${next.section.of}.`;
+    $('m-section').textContent = `Section ${next.section.index}/${next.section.of}, page ${next.page.index}/${next.page.of}.`;
     $('m-label').textContent = `${next.section.label}:`;
-    $('m-text').textContent = next.section.text;
+    $('m-text').textContent = next.page.lines.join(' ');
     draw();
   }
 
@@ -162,6 +152,7 @@
     clearTimeout(retryTimer);
     const mine = abort = new AbortController();
     let fatal = false;
+    armStall();                             // also covers a server that accepts and never answers
     try {
       const res = await fetch('/events', { headers: { Authorization: `Bearer ${token}` }, cache: 'no-store', signal: mine.signal });
       if (res.status === 401) { fatal = true; throw new Error('wrong token'); }
@@ -183,7 +174,10 @@
             else if (line.startsWith('data:')) data.push(line.slice(5).replace(/^ /, ''));
           }
           if (event === 'state' && data.length) {
-            try { show(JSON.parse(data.join('\n'))); } catch { /* ignore a malformed event */ }
+            try {
+              const next = JSON.parse(data.join('\n'));
+              if (next.page && Array.isArray(next.page.lines)) show(next);
+            } catch { /* ignore a malformed event */ }
           }
         }
       }

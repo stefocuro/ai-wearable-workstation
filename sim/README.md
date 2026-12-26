@@ -1,7 +1,9 @@
 # Simulated lens
 
 `lens.html` is one self-contained page (no dependencies, no build) that listens to the real server and draws the
-current section the way a monochrome green 480×640 display would: label, text, section N/M and video N/M.
+current page of the current section the way a monochrome green 480×640 display would: label, the page's lines,
+section N/M, page N/M and video N/M. It draws the lines exactly as the server cut them (`page.lines` in
+[the protocol](../docs/protocol.md)); it does not wrap or trim text itself.
 
 **It is a simulation.** It is a browser canvas, not a capture from glasses, and it says so on the page, outside the
 lens rectangle, so the notice is in every screenshot:
@@ -43,7 +45,10 @@ or use the keyboard on the page, which sends the same `POST /cmd/…` requests:
 - `EventSource` cannot send an `Authorization` header, so the page reads `/events` with `fetch` and a stream reader.
 - The token lives in a JavaScript variable only. It is never put in the URL, in storage or in a cookie, and the
   field is cleared as soon as it is read. Reloading the page forgets it.
-- If the stream drops, or nothing arrives for 40 s (the server sends a keepalive every 15 s), the page dims the last
-  state, marks it `OFFLINE` and reconnects with a back-off of 0.5 s up to 8 s. A wrong token stops it instead.
+- If the stream drops, or nothing arrives for 40 s (the server repeats the state every 15 s), the page dims the last
+  state, marks it `OFFLINE` and reconnects with a back-off of 0.5 s up to 8 s. The 40 s also cover a server that
+  accepts the connection and never answers. A wrong token stops it instead.
+- The page is served with a Content-Security-Policy that allows only its own inline script and style (by hash) and
+  forbids putting it in a frame.
 
 Tests for the route are in `server/test_server.py`.

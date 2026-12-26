@@ -2,9 +2,17 @@
 
     python3 -m unittest discover -s server
 """
+import base64
+import hashlib
+import http.client
 import json
+import os
+import socket
+import subprocess
 import sys
+import re
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -24,8 +32,8 @@ SIM_LABEL = "SIMULATION — browser render at 480×640. Not captured from glasse
 
 class ServerTest(unittest.TestCase):
     def setUp(self):
-        hub = Hub(Prompter(Shoot.load(ROOT / "core" / "sample-shoot.json")))
-        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(hub, TOKEN))
+        self.hub = Hub(Prompter(Shoot.load(ROOT / "core" / "sample-shoot.json"), cols=12, rows=2), max_listeners=3)
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(self.hub, TOKEN, heartbeat=0.3, write_timeout=0.5))
         self.httpd.daemon_threads = True
         self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
@@ -51,9 +59,9 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(self.call("/cmd/next", method="POST", token=None)[0], 401)
 
     def test_command_moves_the_state(self):
-        status, _, body = self.call("/cmd/next", method="POST")
-        self.assertEqual((status, json.loads(body)["section"]["label"]), (200, "Hook 2"))
-        self.assertEqual(json.loads(self.call("/state")[2])["section"]["label"], "Hook 2")
+        status, _, body = self.call("/cmd/next_video", method="POST")
+        self.assertEqual((status, json.loads(body)["video"]["index"]), (200, 2))
+        self.assertEqual(json.loads(self.call("/state")[2])["video"]["index"], 2)
         self.assertEqual(self.call("/cmd/jump", method="POST")[0], 400)
         self.assertEqual(self.call("/nope")[0], 404)
 
@@ -67,9 +75,9 @@ class ServerTest(unittest.TestCase):
                 self.assertEqual(lines[0], "event: state")
                 return json.loads(lines[1].removeprefix("data: "))
 
-            self.assertEqual(event()["section"]["label"], "Hook 1")
-            self.call("/cmd/next", method="POST")
-            self.assertEqual(event()["section"]["label"], "Hook 2")
+            self.assertEqual(event()["video"]["index"], 1)
+            self.call("/cmd/next_video", method="POST")
+            self.assertEqual(event()["video"]["index"], 2)
 
     def test_sim_page_is_served_without_token_and_carries_the_label(self):
         for path in ("/sim", "/sim/"):
@@ -87,6 +95,103 @@ class ServerTest(unittest.TestCase):
         for banned in ("localStorage", "sessionStorage", "document.cookie", "location.search", "location.hash", "new EventSource", "innerHTML"):
             self.assertFalse(banned in page, f"sim/lens.html must not use {banned}")
         self.assertNotRegex(page, r"""(src|href)=["']https?://""")  # no external resources
+
+    def test_sim_csp_blocks_framing_and_unapproved_scripts(self):
+        _, headers, body = self.call("/sim", token=None)
+        csp = headers["Content-Security-Policy"]
+        self.assertIn("frame-ancestors 'none'", csp)
+        self.assertEqual(headers["X-Frame-Options"], "DENY")
+        self.assertNotIn("unsafe-inline", csp)
+        self.assertNotIn("unsafe-eval", csp)
+        # The only script and style allowed are the page's own, by hash.
+        for tag in (b"script", b"style"):
+            inline = re.findall(rb"<" + tag + rb">(.*?)</" + tag + rb">", body, re.S)
+            self.assertEqual(len(inline), 1)
+            digest = base64.b64encode(hashlib.sha256(inline[0]).digest()).decode()
+            self.assertIn(f"{tag.decode()}-src 'sha256-{digest}';", csp)
+        self.assertNotRegex(body.decode(), r"""<[^>]+\s(style|on\w+)=""")  # nothing inline outside those two blocks
+
+    def test_non_ascii_authorization_returns_401(self):
+        for value in ("Bearer \u00e9\u00e9\u00e9", "\u00ff", "Bearer " + TOKEN + "\u00e9"):
+            conn = http.client.HTTPConnection("127.0.0.1", self.httpd.server_address[1], timeout=5)
+            conn.putrequest("GET", "/state")
+            conn.putheader("Authorization", value.encode("latin-1"))
+            conn.endheaders()
+            self.assertEqual(conn.getresponse().status, 401)
+            conn.close()
+
+    def test_state_and_stream_carry_the_page(self):
+        first = json.loads(self.call("/state")[2])
+        self.assertEqual(first["page"]["index"], 1)
+        self.assertGreater(first["page"]["of"], 1)  # 12 x 2 pages in this test server
+        self.assertTrue(all(len(line) <= 12 for line in first["page"]["lines"]) and len(first["page"]["lines"]) <= 2)
+        second = json.loads(self.call("/cmd/next", method="POST")[2])
+        self.assertEqual((second["section"]["label"], second["page"]["index"]), ("Hook 1", 2))
+        self.assertEqual(json.loads(self.call("/state")[2])["page"], second["page"])
+        back = json.loads(self.call("/cmd/back", method="POST")[2])
+        self.assertEqual(back["page"], first["page"])
+
+    def stream(self):
+        request = urllib.request.Request(self.base + "/events", headers={"Authorization": f"Bearer {TOKEN}"})
+        return urllib.request.urlopen(request, timeout=5)
+
+    @staticmethod
+    def read_event(stream):
+        lines = []
+        while (line := stream.readline().decode().rstrip("\n")) or not lines:
+            lines.append(line)
+        return json.loads(lines[1].removeprefix("data: "))
+
+    def test_idle_stream_gets_the_current_state_again_as_heartbeat(self):
+        with self.stream() as stream:
+            first = self.read_event(stream)
+            self.assertEqual(self.read_event(stream), first)  # nothing changed: same state, ~0.3 s later
+
+    def test_sse_slow_reader_is_bounded_and_fast_reader_keeps_receiving(self):
+        # A reader that never takes anything holds one state, the newest, however many commands arrive.
+        idle = self.hub.subscribe()
+        for _ in range(500):
+            last = self.hub.apply("repeat")
+        self.assertEqual(idle.pending(), 1)
+        self.assertEqual(idle.get(0), last)
+        self.hub.unsubscribe(idle)
+
+        # Over the wire: one client opens /events and never reads; another keeps getting every change.
+        stuck = socket.create_connection(("127.0.0.1", self.httpd.server_address[1]))
+        stuck.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024)
+        stuck.sendall(f"GET /events HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {TOKEN}\r\n\r\n".encode())
+        try:
+            with self.stream() as stream:
+                self.read_event(stream)
+                for n in range(1, 4):
+                    self.call("/cmd/first", method="POST")
+                    expected = self.call("/cmd/repeat", method="POST")[2]
+                    while (got := self.read_event(stream)) != json.loads(expected):
+                        pass
+                    self.assertEqual(got["repeats"], 1)
+        finally:
+            stuck.close()
+        deadline = time.monotonic() + 5
+        while self.hub.listeners and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(len(self.hub.listeners), 0)  # both gone: nothing is kept for a closed reader
+
+    def test_listener_count_is_capped(self):
+        streams = [self.stream() for _ in range(3)]
+        try:
+            self.assertEqual(self.call("/events")[0], 503)
+            self.assertEqual(self.call("/state")[0], 200)  # everything else keeps working
+        finally:
+            for stream in streams:
+                stream.close()
+
+    def test_refuses_every_interface_unless_asked(self):
+        env = {**os.environ, "PROMPTER_TOKEN": TOKEN, "PROMPTER_HOST": "0.0.0.0", "PROMPTER_PORT": "0"}
+        env.pop("PROMPTER_ALLOW_ALL_INTERFACES", None)
+        run = subprocess.run([sys.executable, str(ROOT / "server" / "server.py"), str(ROOT / "core" / "sample-shoot.json")],
+                             env=env, capture_output=True, text=True, timeout=10)
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("refusing to listen on every interface", run.stderr)
 
     def test_sim_path_is_exact(self):
         self.assertEqual(self.call("/sim?token=x", token=None)[0], 401)
