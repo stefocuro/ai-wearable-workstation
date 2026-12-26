@@ -8,12 +8,19 @@ struct ContentView: View {
     @State private var state: PrompterState?
     @State private var failed = false
     @State private var crown = 0.0
+    /// The last request started. Each new one waits for it, so requests reach the server in the
+    /// order they were made and answers are applied in that same order: a slow answer (or the
+    /// first load) can never overwrite the result of a later tap.
+    @State private var last: Task<Void, Never>?
 
     var body: some View {
         VStack(spacing: 6) {
             Text(state?.section.label ?? "—").font(.title2).bold()
             Text(state.map { "\($0.video.index)/\($0.video.of) · \($0.video.title)" } ?? "")
                 .font(.footnote).lineLimit(1)
+            if let page = state?.page, page.of > 1 {
+                Text("page \(page.index)/\(page.of)").font(.footnote)
+            }
             if failed { Text("No connection").font(.footnote).foregroundStyle(.red) }
             HStack {
                 Button("Back") { run(.back) }
@@ -28,14 +35,18 @@ struct ContentView: View {
             if value >= 1 { run(.nextVideo) } else if value <= -1 { run(.prevVideo) }
             crown = 0
         }
-        .task { await refresh { try await client.state() } }
+        .onAppear { enqueue { try await client.state() } }
     }
 
     private func run(_ command: PrompterCommand) {
-        Task { await refresh { try await client.send(command) } }
+        enqueue { try await client.send(command) }
     }
 
-    private func refresh(_ call: () async throws -> PrompterState) async {
-        do { state = try await call(); failed = false } catch { failed = true }
+    private func enqueue(_ call: @escaping () async throws -> PrompterState) {
+        let previous = last
+        last = Task {
+            await previous?.value
+            do { state = try await call(); failed = false } catch { failed = true }
+        }
     }
 }

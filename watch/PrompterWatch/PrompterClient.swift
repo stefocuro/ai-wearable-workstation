@@ -5,14 +5,18 @@ import Foundation
 struct PrompterState: Decodable {
     struct Video: Decodable { let index: Int; let of: Int; let title: String }
     struct Section: Decodable { let index: Int; let of: Int; let kind: String; let label: String; let text: String }
+    /// The display page of the section the cursor is on. The server cuts the pages; `next` and
+    /// `back` turn them before changing section (docs/protocol.md).
+    struct Page: Decodable { let index: Int; let of: Int; let lines: [String] }
     let client: String
     let video: Video
     let section: Section
+    let page: Page
     let repeats: Int
     let atEnd: Bool
 
     enum CodingKeys: String, CodingKey {
-        case client, video, section, repeats
+        case client, video, section, page, repeats
         case atEnd = "at_end"
     }
 }
