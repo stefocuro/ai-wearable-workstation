@@ -10,6 +10,11 @@
 // `aix launch-page --params/--params-file`: https://github.com/yodaos-project/AIUI/blob/main/documentation/7-tools/cli.en-US.md
 // Parameters arrive in the page's onLoad(query): https://github.com/yodaos-project/AIUI/blob/main/documentation/1-framework/open-agent-format/page-lifecycle.en-US.md
 //
+// The token belongs to one server. Launch parameters that point at a different server without a new
+// token forget the stored one, so a token is never sent to an address it was not given for.
+// TODO(unverified): localStorage is the only storage the AIUI docs describe; the token sits there
+// as readable JSON. Whether the device offers anything better is not known.
+//
 // TODO(unverified): launch-page needs the ADB development cable. A cable-free way to enter the
 // settings (for example scanning a QR code, as flaibot/rokid-glasses-bots does) is not written.
 
@@ -59,6 +64,8 @@ export function resolveSettings(query, storage) {
   } catch {}
   const before = clean(stored, DEFAULTS);
   const settings = clean(query, before);
+  const asked = clean(query, DEFAULTS);
+  if (settings.url.toLowerCase() !== before.url.toLowerCase() && !asked.token) settings.token = '';
   if (JSON.stringify(settings) !== JSON.stringify(before)) {
     try {
       storage?.setItem(STORAGE_KEY, JSON.stringify(settings));

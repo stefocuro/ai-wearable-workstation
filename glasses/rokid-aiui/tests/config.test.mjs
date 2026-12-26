@@ -47,6 +47,26 @@ test('transport and swapSwipe can be changed on their own', () => {
   assert.equal(s.token, TOKEN);
 });
 
+test('a change of server requires a new token', () => {
+  const store = storage({ ...DEFAULTS, url: 'http://100.64.0.1:8765', token: TOKEN });
+  // Only the address changes: the stored token belongs to the old server and must not travel.
+  const moved = resolveSettings({ url: 'http://100.64.0.9:8765' }, store);
+  assert.equal(moved.url, 'http://100.64.0.9:8765');
+  assert.equal(moved.token, '');
+  assert.equal(isConfigured(moved), false);
+  assert.equal(resolveSettings({}, store).token, ''); // and it is forgotten, not just skipped once
+  // Address and token together: accepted.
+  const other = 'y'.repeat(16);
+  const paired = resolveSettings({ url: 'http://100.64.0.9:8765', token: other }, store);
+  assert.equal(paired.token, other);
+  assert.equal(isConfigured(paired), true);
+  // The same server written differently is not a change.
+  const same = resolveSettings({ url: 'HTTP://100.64.0.9:8765/' }, store);
+  assert.equal(same.token, other);
+  // An invalid token with a new address does not keep the old one either.
+  assert.equal(resolveSettings({ url: 'http://100.64.0.7:8765', token: 'short' }, store).token, '');
+});
+
 test('corrupt or missing storage does not throw', () => {
   const broken = { getItem: () => '{not json', setItem: () => { throw new Error('full'); } };
   assert.deepEqual(resolveSettings({}, broken), DEFAULTS);

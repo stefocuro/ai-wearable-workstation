@@ -22,7 +22,7 @@ import wx from 'wx';
 import { resolveSettings, isConfigured } from '../../lib/config.js';
 import { createPrompterClient } from '../../lib/client.js';
 import { createGestureReader, resolveGesture } from '../../lib/gestures.js';
-import { PROFILES, metrics, paginate } from '../../lib/paginate.js';
+import { PROFILES, metrics, textCols } from '../../lib/paginate.js';
 
 const STATUS_TEXT = {
   connecting: 'connecting…',
@@ -52,8 +52,6 @@ export default {
     this.settings = resolveSettings(query || {}, localStorage);
     this.gestures = createGestureReader({ swapSwipe: this.settings.swapSwipe });
     this.state = null;
-    this.pages = [['']];
-    this.page = 0;
     this.sectionKey = '';
     this.link = 'stopped';
     this.keyLog = [];
@@ -90,7 +88,7 @@ export default {
 
   // "Use it to pause timers, animations, polling, and other work needed only while the page is visible":
   // https://github.com/yodaos-project/AIUI/blob/main/documentation/3-api/framework/page.en-US.md
-  // The server sends the current state on every connect, so nothing is lost by closing here.
+  // The server sends the current state (section and page) on every connect, so nothing is lost by closing here.
   // TODO(unverified): whether onHide fires when the display sleeps during a shoot, and whether the
   // page gets onShow again by itself afterwards.
   onHide() {
@@ -104,8 +102,10 @@ export default {
   // onNetworkStatus(event) with event.online; the doc says a route change can break open streams
   // and to recreate them when the network recovers:
   // https://github.com/yodaos-project/AIUI/blob/main/documentation/1-framework/open-agent-format/page-events.en-US.md
+  // A stream that still reads as 'live' may be the broken one, so it is recreated too. Only a
+  // client that was stopped on purpose (hidden page, wrong token) is left alone.
   onNetworkStatus(event) {
-    if (event && event.online && this.client && this.link !== 'live' && this.link !== 'stopped') {
+    if (event && event.online && this.client && this.link !== 'unauthorized' && this.link !== 'stopped') {
       this.client.start();
     }
   },
@@ -124,14 +124,11 @@ export default {
       if (gesture === 'tap') this.client.start();
       return;
     }
-    const action = resolveGesture(gesture, { page: this.page, pages: this.pages.length });
-    if (!action) return;
-    if (action.type === 'page') {
-      this.page = action.page;
-      this.render();
-      return;
-    }
-    this.client.send(action.command).catch(() => {
+    // The page cursor lives on the server: a swipe is `next` / `back` and the new page comes
+    // back on the stream, the same one the watch moves.
+    const command = resolveGesture(gesture);
+    if (!command) return;
+    this.client.send(command).catch(() => {
       this.setData({ status: 'not sent · no connection' });
     });
   },
@@ -173,15 +170,10 @@ export default {
     return { ...metrics(profile), width: profile.width, height: profile.height, measured };
   },
 
+  // The only way anything reaches the screen: states from the stream (or the poll), in order.
   applyState(state) {
-    const key = `${state.video.index}/${state.section.index}/${state.repeats}`;
-    if (key !== this.sectionKey) {
-      this.sectionKey = key;
-      this.page = 0;
-    }
+    this.sectionKey = `${state.video.index}/${state.section.index}/${state.repeats}`;
     this.state = state;
-    this.pages = paginate(state.section.text, this.grid);
-    this.page = Math.min(this.page, this.pages.length - 1);
     this.render();
   },
 
@@ -196,17 +188,20 @@ export default {
   },
 
   render() {
-    const { section, video, at_end: atEnd } = this.state;
-    const lastPage = this.page === this.pages.length - 1;
+    const { section, video, page, at_end: atEnd } = this.state;
     const parts = [];
-    if (this.pages.length > 1) parts.push(`page ${this.page + 1}/${this.pages.length}`);
-    if (atEnd && lastPage) parts.push('end');
+    if (page.of > 1) parts.push(`page ${page.index}/${page.of}`);
+    if (atEnd) parts.push('end');
+    // The server cuts pages for a fixed grid (PROMPTER_PAGE_COLS x PROMPTER_PAGE_ROWS). If this
+    // display holds less, the overflow is clipped: say so instead of hiding it.
+    const tooBig = page.lines.length > this.grid.rows || page.lines.some((t) => textCols(t) > this.grid.cols);
+    if (tooBig) parts.push('page > display');
     // this.setData(patch): https://github.com/yodaos-project/AIUI/blob/main/documentation/3-api/framework/page.en-US.md
     this.setData({
       view: 'prompt',
       label: section.label,
       position: `${section.index}/${section.of} · video ${video.index}/${video.of}`,
-      lines: this.pages[this.page].map((t, i) => ({ id: `${this.sectionKey}-${this.page}-${i}`, t: t || ' ' })),
+      lines: page.lines.map((t, i) => ({ id: `${this.sectionKey}-${page.index}-${i}`, t: t || ' ' })),
       pageInfo: parts.join(' · '),
       status: STATUS_TEXT[this.link] || '',
     });

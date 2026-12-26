@@ -24,7 +24,8 @@ export const DEFAULT_KEYMAP = {
   // or replaces `Enter` for a tap; mapping it blind could fire `repeat` on every swipe.
 };
 
-// One swipe may arrive as two arrow keys (see above), so a second one inside this window is dropped.
+// One swipe may arrive as two arrow keys (see above), so a second one IN THE SAME DIRECTION inside
+// this window is dropped. A key in the other direction is a new gesture and always counts.
 export const SWIPE_DEBOUNCE_MS = 300;
 export const TAP_DEBOUNCE_MS = 400;
 
@@ -36,15 +37,18 @@ export function createGestureReader({ keymap = DEFAULT_KEYMAP, swapSwipe = false
   const forward = swapSwipe ? keymap.back : keymap.forward;
   const back = swapSwipe ? keymap.forward : keymap.back;
   let lastSwipe = -Infinity;
+  let lastDirection = null;
   let lastTap = -Infinity;
 
   return {
     read(code) {
       const t = now();
       if (forward.includes(code) || back.includes(code)) {
-        if (t - lastSwipe < SWIPE_DEBOUNCE_MS) return null;
+        const direction = forward.includes(code) ? 'forward' : 'back';
+        if (direction === lastDirection && t - lastSwipe < SWIPE_DEBOUNCE_MS) return null;
         lastSwipe = t;
-        return forward.includes(code) ? 'forward' : 'back';
+        lastDirection = direction;
+        return direction;
       }
       if (keymap.tap.includes(code)) {
         if (t - lastTap < TAP_DEBOUNCE_MS) return null;
@@ -61,17 +65,14 @@ export function createGestureReader({ keymap = DEFAULT_KEYMAP, swapSwipe = false
 }
 
 /**
- * What a gesture does, given where the reader is inside the current section.
- * Swipes turn pages first; at the edge of a section they move the whole prompter.
- * @returns {{type: 'page', page: number} | {type: 'command', command: 'next'|'back'|'repeat'} | null}
+ * The command a gesture sends. The server keeps the page cursor (docs/protocol.md): `next` and
+ * `back` turn the page first and change section at its edge, so the glasses hold no position of
+ * their own and cannot disagree with the watch.
+ * @returns {'next'|'back'|'repeat'|null}
  */
-export function resolveGesture(gesture, { page, pages }) {
-  if (gesture === 'forward') {
-    return page < pages - 1 ? { type: 'page', page: page + 1 } : { type: 'command', command: 'next' };
-  }
-  if (gesture === 'back') {
-    return page > 0 ? { type: 'page', page: page - 1 } : { type: 'command', command: 'back' };
-  }
-  if (gesture === 'tap') return { type: 'command', command: 'repeat' };
+export function resolveGesture(gesture) {
+  if (gesture === 'forward') return 'next';
+  if (gesture === 'back') return 'back';
+  if (gesture === 'tap') return 'repeat';
   return null;
 }

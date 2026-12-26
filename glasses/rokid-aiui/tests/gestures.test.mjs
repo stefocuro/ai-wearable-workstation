@@ -54,12 +54,22 @@ test('swapSwipe reverses the two directions only', () => {
   assert.equal(r.read('Enter'), 'tap');
 });
 
-test('resolveGesture: swipes turn pages first, then move the prompter', () => {
-  assert.deepEqual(resolveGesture('forward', { page: 0, pages: 3 }), { type: 'page', page: 1 });
-  assert.deepEqual(resolveGesture('forward', { page: 2, pages: 3 }), { type: 'command', command: 'next' });
-  assert.deepEqual(resolveGesture('forward', { page: 0, pages: 1 }), { type: 'command', command: 'next' });
-  assert.deepEqual(resolveGesture('back', { page: 2, pages: 3 }), { type: 'page', page: 1 });
-  assert.deepEqual(resolveGesture('back', { page: 0, pages: 3 }), { type: 'command', command: 'back' });
-  assert.deepEqual(resolveGesture('tap', { page: 1, pages: 3 }), { type: 'command', command: 'repeat' });
-  assert.equal(resolveGesture(null, { page: 0, pages: 1 }), null);
+test('a fast reverse swipe is preserved and a duplicate key is ignored', () => {
+  const { r, wait } = reader();
+  assert.equal(r.read('ArrowDown'), 'forward');
+  wait(40);
+  assert.equal(r.read('ArrowDown'), null); // second key of the same swipe
+  wait(160);
+  assert.equal(r.read('ArrowUp'), 'back'); // 200 ms later, the other way: a new gesture
+  wait(40);
+  assert.equal(r.read('ArrowUp'), null);
+  wait(100);
+  assert.equal(r.read('ArrowDown'), 'forward');
+});
+
+test('resolveGesture: every gesture is a server command; the server owns the page cursor', () => {
+  assert.equal(resolveGesture('forward'), 'next');
+  assert.equal(resolveGesture('back'), 'back');
+  assert.equal(resolveGesture('tap'), 'repeat');
+  assert.equal(resolveGesture(null), null);
 });

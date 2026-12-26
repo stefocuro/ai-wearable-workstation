@@ -60,6 +60,16 @@ test('wrapText: accented Spanish counts one column per letter, CJK two', () => {
   assert.deepEqual(wrapText('你好世界', 4), ['你好', '世界']);
 });
 
+test('pagination preserves combining graphemes', () => {
+  const e = 'e\u0301'; // "e" + combining acute accent, as some keyboards and files write "é"
+  assert.equal(textCols(e.repeat(6)), 6);
+  assert.deepEqual(wrapText(e.repeat(6), 4), [e.repeat(4), e.repeat(2)]); // never an accent alone on a line
+  assert.deepEqual(wrapText(`caf${e} caf${e}`, 4), [`caf${e}`, `caf${e}`]);
+  for (const page of paginate(`${e.repeat(40)} ${e.repeat(7)}`, { cols: 5, rows: 2 })) {
+    for (const line of page) assert.doesNotMatch(line, /^[\u0300-\u036f]/);
+  }
+});
+
 test('paginate: pages hold at most `rows` lines and together hold every word once', () => {
   const long = sampleTexts.join(' ').repeat(3);
   for (const grid of [metrics(PROFILES['aiui-green']), metrics(PROFILES['rokid-480x640']), { cols: 10, rows: 2 }]) {

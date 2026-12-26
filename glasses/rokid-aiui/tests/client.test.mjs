@@ -8,6 +8,7 @@ const STATE = (label) => ({
   client: 'demo', date: '2027-01-12', repeats: 0, at_end: false,
   video: { index: 1, of: 1, title: 't' },
   section: { index: 1, of: 2, kind: 'hook', label, text: 'Some text.' },
+  page: { index: 1, of: 1, lines: ['Some text.'] },
 });
 const frame = (state) => new TextEncoder().encode(`event: state\ndata: ${JSON.stringify(state)}\n\n`);
 const tick = () => new Promise((resolve) => setImmediate(resolve));
@@ -146,12 +147,14 @@ test('fetch transport: 401 stops for good instead of retrying', async () => {
 });
 
 test('fetch transport: a silent connection is dropped by the watchdog exactly once', async () => {
-  const { client, timers, net, statuses } = harness();
+  const { client, timers, net, states, statuses } = harness();
   client.start();
   await tick();
-  net.streams[0].push(new TextEncoder().encode(': keepalive\n\n'));
-  await tick();
-  assert.deepEqual(timers.delays(), [WATCHDOG_MS]); // re-armed by the keepalive, still one timer
+  net.streams[0].push(frame(STATE('Hook 1')));
+  net.streams[0].push(frame(STATE('Hook 1'))); // the server's heartbeat: the same state again
+  await tick(); await tick();
+  assert.deepEqual(states, ['Hook 1']); // shown once
+  assert.deepEqual(timers.delays(), [WATCHDOG_MS]); // re-armed by the heartbeat, still one timer
   timers.fire(WATCHDOG_MS);
   await tick();
   assert.equal(net.streams[0].aborted, true);
@@ -180,6 +183,8 @@ test('ignores events that are not a prompter state', async () => {
   net.streams[0].push(enc.encode('event: other\ndata: {"section":{"label":"X","text":"y"},"video":{}}\n\n'));
   net.streams[0].push(enc.encode('event: state\ndata: not json\n\n'));
   net.streams[0].push(enc.encode('event: state\ndata: {"section": {"label": 5}}\n\n'));
+  const { page, ...old } = STATE('No page'); // a state from before the protocol had `page`
+  net.streams[0].push(frame(old));
   net.streams[0].push(frame(STATE('Real')));
   await tick(); await tick();
   assert.deepEqual(states, ['Real']);
@@ -197,6 +202,7 @@ test('wx transport: passes the header, delivers messages, reconnects on error', 
     onStatus: (s) => statuses.push(s),
     deps: {
       setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout,
+      fetch: async () => ({ ok: true, status: 200, json: async () => STATE('probe') }), // the 401 probe
       createEventSource(options) {
         const task = { options, closed: false, onOpen(f) { this.open = f; }, onMessage(f) { this.message = f; }, onError(f) { this.error = f; }, close() { this.closed = true; } };
         tasks.push(task);
@@ -216,6 +222,7 @@ test('wx transport: passes the header, delivers messages, reconnects on error', 
   assert.equal(tasks[0].closed, true);
   assert.deepEqual(timers.delays(), [BACKOFF_MS[0]]);
   timers.fire(BACKOFF_MS[0]);
+  await tick();
   assert.equal(tasks.length, 2);
   tasks[0].message({ data: JSON.stringify(STATE('Stale')), event: 'state' }); // from the dead task
   tasks[1].message({ data: JSON.stringify(STATE('Hook 2')), event: 'state' });
@@ -229,4 +236,127 @@ test('send() rejects a command the protocol does not have, without touching the 
   const { client, net } = harness();
   await assert.rejects(client.send('explode'), /unknown command/);
   assert.equal(net.calls.length, 0);
+});
+
+function wxHarness(fetch) {
+  const timers = fakeTimers();
+  const tasks = [];
+  const states = [];
+  const statuses = [];
+  const client = createPrompterClient({
+    baseUrl: 'http://prompter.test:8765', token: TOKEN, transport: 'wx',
+    onState: (s) => states.push(s.section.label),
+    onStatus: (s) => statuses.push(s),
+    deps: {
+      setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout, fetch,
+      createEventSource() {
+        const task = { closed: false, onOpen(f) { this.open = f; }, onMessage(f) { this.message = f; }, onError(f) { this.error = f; }, close() { this.closed = true; } };
+        tasks.push(task);
+        return task;
+      },
+    },
+  });
+  return { client, timers, tasks, states, statuses };
+}
+
+test('wx transport: a silent disconnect is recovered by the watchdog, and a 401 stops the retries', async () => {
+  const probes = [];
+  const answers = [{ ok: true, status: 200 }, { ok: false, status: 401 }];
+  const fetch = async (url) => {
+    probes.push(url);
+    const answer = answers.shift();
+    return { ...answer, json: async () => (answer.ok ? STATE('probe') : { error: 'unauthorized' }) };
+  };
+  const { client, timers, tasks, states, statuses } = wxHarness(fetch);
+  client.start();
+  assert.deepEqual(timers.delays(), [WATCHDOG_MS]); // armed before the stream even opens
+  tasks[0].open();
+  tasks[0].message({ data: JSON.stringify(STATE('Hook 1')), event: 'state' });
+  assert.deepEqual(timers.delays(), [WATCHDOG_MS]);
+
+  // The link dies without an error callback: nothing arrives, not even the heartbeat.
+  timers.fire(WATCHDOG_MS);
+  assert.equal(tasks[0].closed, true);
+  assert.deepEqual(statuses, ['connecting', 'live', 'retrying']);
+  timers.fire(BACKOFF_MS[0]);
+  assert.equal(tasks.length, 2);
+
+  // An error with a reachable server and a good token: keep retrying.
+  tasks[1].error({ errMsg: 'reset' });
+  await tick(); await tick();
+  assert.equal(client.running, true);
+  timers.fire(BACKOFF_MS[1]);
+  assert.equal(tasks.length, 3);
+
+  // An error and the server says 401: stop for good.
+  tasks[2].error({ errMsg: 'failed' });
+  await tick(); await tick();
+  assert.equal(client.running, false);
+  assert.equal(statuses.at(-1), 'unauthorized');
+  assert.deepEqual(timers.delays(), []);
+  assert.deepEqual(probes, ['http://prompter.test:8765/state', 'http://prompter.test:8765/state']);
+  assert.deepEqual(states, ['Hook 1']);
+});
+
+test('a late POST answer cannot overwrite a newer state from the stream', async () => {
+  // 1 -> 2 -> 3 -> 2: the stream shows state 3, then the slow answer to the command that
+  // produced state 2 arrives. Only the stream draws, so the screen stays on 3.
+  const timers = fakeTimers();
+  const net = fakeNet();
+  let answerPost;
+  const fetch = (url, init = {}) => {
+    if (init.method === 'POST') return new Promise((resolve) => { answerPost = resolve; });
+    return net.fetch(url, init);
+  };
+  const states = [];
+  const client = createPrompterClient({
+    baseUrl: 'http://prompter.test:8765', token: TOKEN,
+    onState: (s) => states.push(s.section.label),
+    deps: { fetch, setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout },
+  });
+  client.start();
+  await tick();
+  net.streams[0].push(frame(STATE('1')));
+  await tick();
+  const sent = client.send('next');
+  net.streams[0].push(frame(STATE('2')));
+  net.streams[0].push(frame(STATE('3'))); // someone else (the watch) moved on meanwhile
+  await tick(); await tick();
+  answerPost({ ok: true, status: 200, json: async () => STATE('2') });
+  assert.equal((await sent).section.label, '2'); // the caller still gets the answer
+  await tick();
+  assert.deepEqual(states, ['1', '2', '3']);
+  client.stop();
+});
+
+test('poll transport: one request at a time, and a command triggers a poll right away', async () => {
+  const timers = fakeTimers();
+  const calls = [];
+  const waiting = [];
+  const fetch = (url, init = {}) => new Promise((resolve) => {
+    calls.push(`${init.method} ${new URL(url).pathname}`);
+    waiting.push((label) => resolve({ ok: true, status: 200, json: async () => STATE(label) }));
+  });
+  const states = [];
+  const client = createPrompterClient({
+    baseUrl: 'http://prompter.test:8765', token: TOKEN, transport: 'poll',
+    onState: (s) => states.push(s.section.label),
+    deps: { fetch, setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout },
+  });
+  client.start();
+  await tick();
+  waiting.shift()('1');
+  await tick(); await tick();
+  assert.deepEqual(timers.delays().length, 1); // waiting for the next tick
+  const sent = client.send('next');
+  await tick();
+  waiting.shift()('2'); // the POST answer: not drawn
+  await sent;
+  await tick();
+  assert.deepEqual(calls, ['GET /state', 'POST /cmd/next', 'GET /state']); // polled without waiting
+  assert.deepEqual(timers.delays(), []);
+  waiting.shift()('2');
+  await tick(); await tick();
+  assert.deepEqual(states, ['1', '2']);
+  client.stop();
 });

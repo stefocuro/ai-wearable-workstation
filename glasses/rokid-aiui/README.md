@@ -5,8 +5,8 @@ The Rokid-specific parts are written from the AIUI documentation alone, and the 
 `aix preview`) have not been run on this project either.
 
 It shows the current section of the script on the green display of Rokid Glasses: the section label
-(`Hook 2`), its text split into pages that fit, and where you are (`2/5 · video 1/2`). The watch moves
-the prompter; the temple touchpad is a backup.
+(`Hook 2`), the current page of its text, and where you are (`2/5 · video 1/2`, `page 2/3`). The watch moves
+the prompter; the temple touchpad is a backup. Both move the same cursor, which lives on the server.
 
 [AIUI](https://github.com/yodaos-project/AIUI) is Rokid's JavaScript agent framework. An agent is
 installed through the Hi Rokid phone app or over ADB, with no APK.
@@ -16,9 +16,9 @@ installed through the Hi Rokid phone app or over ADB, with no APK.
 | File | What it does | Tested |
 |---|---|---|
 | `lib/sse.js` | Server-Sent Events parser | Node |
-| `lib/paginate.js` | Wraps text into lines and pages for the display | Node |
-| `lib/gestures.js` | Touchpad key codes → page turn or `next` / `back` / `repeat` | Node |
-| `lib/config.js` | Server address and token: launch parameters, then `localStorage` | Node |
+| `lib/paginate.js` | The paging rules and the display grid. The server cuts the pages with the same rules (`core/prompter.py`); this file is the reference it is checked against | Node, and against the real server |
+| `lib/gestures.js` | Touchpad key codes → `next` / `back` / `repeat` | Node |
+| `lib/config.js` | Server address and token: launch parameters, then `localStorage`; a new address needs a new token | Node |
 | `lib/client.js` | `/events` listener with reconnect, and `POST /cmd/<command>` | Node, against the real server |
 | `pages/index/index.ink` | The page: lifecycle, key events, drawing | Logic only, in Node with stand-ins for `wx`, `window` and `localStorage`. Template and styles: not at all |
 | `app.json`, `app.js`, `AGENTS.md` | Agent manifest | Not validated with `aix check` |
@@ -30,17 +30,23 @@ cd glasses/rokid-aiui
 node --test          # Node 20 or later; python3 for the tests that start the server
 ```
 
-44 tests, about 25 seconds (one waits for the server's 15-second keepalive). `tests/live-server.test.mjs` starts
+51 tests, about 25 seconds (one waits for the server's 15-second heartbeat). `tests/live-server.test.mjs` starts
 `server/server.py` with `core/sample-shoot.json` on a free local port, with a token generated for the
 run, and stops it at the end.
 
 What they show:
 
 - The parser handles the server's exact frames, however the bytes are split.
-- No line is wider than the display allows, no page has more lines than fit, and no word is lost.
+- No line is wider than the display allows, no page has more lines than fit, no word is lost, and an
+  accent written as a combining mark is never cut off from its letter.
 - Against the real server: the state arrives on connect and after every command; a wrong token is
   reported and not retried; the client reconnects by itself when the server is stopped and started
-  again; the keepalive keeps an idle connection open; polling works as a fallback.
+  again; the heartbeat keeps an idle connection open and is not drawn twice; polling works as a fallback.
+- Pages, against the real server: the pages it cuts are the ones `lib/paginate.js` cuts (accents and CJK
+  included); a command from the glasses and one from another client walk the same pages; after a
+  reconnect the same page is on screen.
+- A late answer to a command cannot overwrite a newer state; a quick swipe the other way is not dropped;
+  a new server address without a new token leaves the client unconfigured.
 - The page logic, fed by the real server: launch parameters → text on screen → swipes and taps move
   the prompter → a hidden page stops listening and catches up when shown again.
 
@@ -92,13 +98,15 @@ survives that path is the first thing to find out, and the reason there are thre
 
 | Touchpad | Key code | Does |
 |---|---|---|
-| Swipe forward | `ArrowDown` | Next page of the section; on the last page, `next` |
-| Swipe back | `ArrowUp` | Previous page; on the first page, `back` |
-| Tap | `Enter` | `repeat` |
+| Swipe forward | `ArrowDown` | `next`: next page of the section; on its last page, next section |
+| Swipe back | `ArrowUp` | `back`: previous page; on the first page, the previous section's last page |
+| Tap | `Enter` | `repeat` (back to page 1 of the section) |
 | Double tap | `Backspace` | Left to the system: closes the agent |
 
-The watch has no notion of pages. If a section is longer than one page, the watch's `next` skips the
-rest of it. Keep sections to one page (about 220 characters at the default size) or turn pages on the temple.
+The page cursor lives on the server ([protocol](../../docs/protocol.md)), so the watch's Next and a swipe
+do the same thing and neither skips the rest of a long section. The server cuts pages for one grid
+(28 × 8 by default). If the display measures smaller than that, the footer shows `page > display`: start
+the server with `PROMPTER_PAGE_COLS` / `PROMPTER_PAGE_ROWS` set to what `debug: true` reports.
 
 ## Rokid APIs used, and where each is documented
 
@@ -128,18 +136,23 @@ documented with a URL only.
 1. **Viewport of a full-screen page on the green display.** AIUI's monochrome spec says 480 × 352;
    Rokid's native guide says 480 × 640 with content between y = 80 and y = 560. The page measures
    `window.innerWidth/innerHeight` and falls back to 480 × 352. (`pages/index/index.ink`)
-2. **Glyph width.** Lines are cut at 28 characters assuming a monospace font 0.6 em wide. If the device
-   font is wider, lines will overflow or wrap. (`lib/paginate.js`)
+2. **Glyph width and page size.** The server cuts lines at 28 characters and pages at 8 lines, assuming
+   a monospace font 0.6 em wide on the 480 × 352 area. If the device font is wider or the area smaller,
+   lines are clipped until the server's page size is changed. (`lib/paginate.js`, `core/prompter.py`)
 3. **Which key code each gesture sends.** The documentation lists the codes but not the gestures. The
    mapping follows two other developers' device logs. `GlobalHook` is not mapped. (`lib/gestures.js`)
-4. **`wx.createEventSource`**: whether named events (`event: state`) reach `onMessage`, how a 401 is
-   reported, and whether keepalive comments are visible. On this transport a wrong token retries forever
-   and there is no watchdog. (`lib/client.js`)
+4. **`wx.createEventSource`**: whether named events (`event: state`) reach `onMessage`, and how a 401 is
+   reported. The client does not depend on the second: after an error it asks `GET /state` with plain
+   `fetch` and stops if that says 401. It does depend on the first: the 40-second watchdog is fed by the
+   server's repeated `state` event, so if named events never arrive this transport shows nothing and
+   reconnects every 40 seconds (use `fetch` or `poll`). (`lib/client.js`)
 5. **Display sleep.** Whether `onHide` fires when the display turns off mid-take and `onShow` fires when
    it comes back. No documented way to keep the display on from an AIUI agent was found. (`pages/index/index.ink`)
-6. **Settings without a cable.** Not written. (`lib/config.js`)
+6. **Settings without a cable.** Not written. The token is kept in `localStorage` as readable text, the
+   only storage the AIUI documentation describes. (`lib/config.js`)
 7. **Plain `http://` to a tailnet address.** The documentation says HTTP and HTTPS; flaibot's agent does
-   it. Not tried here.
+   it. Not tried here. The stretch from the glasses to the phone is not covered by the tailnet's
+   encryption; what protects it (the Bluetooth link) has not been checked.
 8. **Whether `.ink` accepts this exact file.** No `aix check` has been run.
 
 ## Licence and credits

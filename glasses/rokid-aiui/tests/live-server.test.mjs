@@ -12,6 +12,7 @@ import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createPrompterClient } from '../lib/client.js';
 import { STORAGE_KEY } from '../lib/config.js';
+import { paginate } from '../lib/paginate.js';
 
 const REPO = fileURLToPath(new URL('../../../', import.meta.url));
 const hasPython = spawnSync('python3', ['--version']).status === 0;
@@ -35,10 +36,10 @@ function freePort() {
   });
 }
 
-async function startServer() {
-  const child = spawn('python3', [join(REPO, 'server/server.py'), join(REPO, 'core/sample-shoot.json')], {
+async function startServer({ shoot = join(REPO, 'core/sample-shoot.json'), env = {} } = {}) {
+  const child = spawn('python3', [join(REPO, 'server/server.py'), shoot], {
     // PYTHONDONTWRITEBYTECODE: leave no __pycache__ behind in core/.
-    env: { ...process.env, PROMPTER_TOKEN: token, PROMPTER_PORT: String(port), PROMPTER_HOST: '127.0.0.1', PYTHONDONTWRITEBYTECODE: '1' },
+    env: { ...process.env, PROMPTER_TOKEN: token, PROMPTER_PORT: String(port), PROMPTER_HOST: '127.0.0.1', PYTHONDONTWRITEBYTECODE: '1', ...env },
     stdio: 'ignore',
   });
   for (let i = 0; i < 100; i++) {
@@ -196,18 +197,8 @@ test('page logic: launch parameters -> text on screen -> gestures move the promp
   await command('next_video');
   await until(() => page.data.position === '1/3 · video 2/2', 'other video');
 
-  // Small display: the same section needs several pages and swipes turn them before moving on.
-  page.grid = { ...page.grid, cols: 12, rows: 2 };
-  await sleep(350);
   await command('next'); // Body of video 2
   await until(() => page.data.label === 'Body', 'Body');
-  assert.match(page.data.pageInfo, /^page 1\/\d+$/);
-  const pages = page.pages.length;
-  assert.ok(pages > 1);
-  key('ArrowDown');
-  assert.equal(page.data.pageInfo, `page 2/${pages}`);
-  assert.equal(page.data.label, 'Body'); // still the same section
-  assert.equal((await state()).section.label, 'Body');
 
   page.onHide();
   await rewind();
@@ -254,14 +245,88 @@ test('reconnects by itself after the server goes away and comes back', { skip },
   client.stop();
 });
 
-test('the server keepalive (every 15 s) keeps an idle connection open', { skip }, async (t) => {
+test('the server heartbeat (every 15 s) keeps an idle connection open and is not drawn twice', { skip }, async (t) => {
   const { client, labels, statuses } = listen({ watchdogMs: 17000 });
   t.after(() => client.stop());
   client.start();
   await until(() => labels.length === 1, 'first state');
-  await sleep(19000); // longer than the watchdog: only a keepalive can have re-armed it
+  await sleep(19000); // longer than the watchdog: only a heartbeat can have re-armed it
   assert.deepEqual(statuses, ['connecting', 'live']);
+  assert.equal(labels.length, 1); // the repeated state did not reach onState
   await command('next');
   await until(() => labels.length === 2, 'state after 19 s idle');
+  client.stop();
+});
+
+// ---- pages: the server cuts them, the watch and the glasses walk the same ones ----------------
+
+const TRICKY = {
+  client: 'demo', date: '2027-01-12',
+  videos: [
+    { title: 'Pages', sections: [
+      { kind: 'hook', label: 'Hook', text: 'Short.' },
+      { kind: 'body', label: 'Body', text: 'Uno.\nDos.\nTres.\nCuatro.\nCinco.' },
+      { kind: 'cta', label: 'CTA', text: '\u00bfQu\u00e9 pas\u00f3 aqu\u00ed? Se\u00f1or, cafe\u0301 cafe\u0301 \u4f60\u597d\u4e16\u754c supercalifragilistic\n\nend  of   it' },
+    ] },
+    { title: 'Last', sections: [{ kind: 'hook', label: 'Hook', text: 'The end.' }] },
+  ],
+};
+const GRID = { cols: 12, rows: 2 };
+
+test('pages: watch and glasses walk the same pages, and a reconnect lands on the same one', { skip }, async (t) => {
+  await stopServer(server);
+  const shoot = join(scratch, 'tricky-shoot.json');
+  writeFileSync(shoot, JSON.stringify(TRICKY));
+  server = await startServer({ shoot, env: { PROMPTER_PAGE_COLS: String(GRID.cols), PROMPTER_PAGE_ROWS: String(GRID.rows) } });
+  const state = async () => (await fetch(`${base}/state`, { headers: auth })).json();
+  const post = async (name) => (await command(name)).json();
+  const at = (s) => `${s.video.index}:${s.section.label}:${s.page.index}/${s.page.of}`;
+
+  // The whole script, page by page, as the watch's Next button would walk it.
+  const walked = [];
+  let s = await state();
+  for (let i = 0; i < 50; i++) {
+    walked.push(s);
+    if (s.at_end) break;
+    s = await post('next');
+  }
+  assert.equal(walked.at(-1).at_end, true);
+  assert.equal(walked.filter((w) => w.at_end).length, 1); // only the very last page
+  assert.deepEqual(walked.slice(0, 5).map(at), ['1:Hook:1/1', '1:Body:1/3', '1:Body:2/3', '1:Body:3/3', '1:CTA:1/4']);
+  assert.equal(at(await post('next')), at(walked.at(-1))); // no wrap
+
+  // The Python pager cuts exactly what the JavaScript reference cuts, accents and CJK included.
+  for (const w of walked) {
+    const reference = paginate(w.section.text, GRID);
+    assert.equal(w.page.of, reference.length, w.section.label);
+    assert.deepEqual(w.page.lines, reference[w.page.index - 1], at(w));
+  }
+
+  // `back` enters a section on its last page; `repeat`, `first` and a video change on its first.
+  await post('prev_video'); await post('first');
+  for (let i = 0; i < 4; i++) await post('next'); // CTA 1/4
+  assert.equal(at(await post('back')), '1:Body:3/3');
+  assert.equal(at(await post('repeat')), '1:Body:1/3');
+  await post('next');
+  assert.equal(at(await post('next_video')), '2:Hook:1/1');
+  assert.equal(at(await post('back')), '1:CTA:4/4');
+  assert.equal(at(await post('first')), '1:Hook:1/1');
+
+  // The glasses draw the server's page; a temple swipe and the watch move the same cursor.
+  const seen = [];
+  const { client } = listen({ onState: (st) => seen.push(`${at(st)}|${st.page.lines.join('/')}`), backoffMs: [100] });
+  t.after(() => client.stop());
+  client.start();
+  await until(() => seen.length === 1, 'first page');
+  await client.send('next'); // swipe on the glasses
+  await command('next'); // Next on the watch
+  await until(() => seen.length === 3, 'two page turns');
+  assert.deepEqual(seen, ['1:Hook:1/1|Short.', '1:Body:1/3|Uno./Dos.', '1:Body:2/3|Tres./Cuatro.']);
+
+  // The link drops mid-section (page hidden, display asleep): coming back shows the exact page.
+  client.stop();
+  client.start();
+  await until(() => seen.length === 4, 'state after reconnect');
+  assert.equal(seen[3], '1:Body:2/3|Tres./Cuatro.');
   client.stop();
 });

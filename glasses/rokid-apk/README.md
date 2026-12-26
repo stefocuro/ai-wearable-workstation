@@ -22,7 +22,7 @@ can reach (same LAN, or a public HTTPS endpoint), not a tailnet-only one.
 
 ## Platform facts
 
-From Rokid's "bare-metal" guide 1.0.0 (5 Jun 2026), as summarised in `investigacion/01-rokid.md`. The page
+From Rokid's "bare-metal" guide 1.0.0 (5 Jun 2026), taken from my own notes on it. The page
 is rendered by script and could not be re-read while writing this, so treat these as second-hand until checked:
 <https://custom.rokid.com/prod/rokid_web/ff28c865a9634876be98cbc293588460/pc/us/index.html>
 
@@ -45,12 +45,13 @@ From community code read for this plan (commit dates in the table below):
 
 One activity, one foreground service, no phone app.
 
-1. **Display.** A single `Activity`, portrait, black background, `FLAG_KEEP_SCREEN_ON`. Draw the label and the
-   lines with the same wrapping rules as `../rokid-aiui/lib/paginate.js` (profile `rokid-480x640`: 28 columns ×
-   12 rows at 26 px); port that file and its tests to Kotlin rather than re-deriving it.
+1. **Display.** A single `Activity`, portrait, black background, `FLAG_KEEP_SCREEN_ON`. Draw the label and
+   `page.lines` from the server ([protocol](../../docs/protocol.md)), with the server started for this
+   display's grid (profile `rokid-480x640` in `../rokid-aiui/lib/paginate.js`: 28 columns × 12 rows at 26 px,
+   to be measured). No wrapping code on the glasses.
 2. **Connection.** OkHttp with `readTimeout(0)` on `GET /events`, bearer token, same reconnect rules as
    `../rokid-aiui/lib/client.js` (backoff 1-2-4-8-10 s, 40 s watchdog, stop on 401). `POST /cmd/<command>` for
-   the touchpad.
+   the touchpad; draw only what the stream delivers, never the answer to a command.
 3. **Recording.** CameraX `VideoCapture` bound without a `Preview` use case; start when the first section of a
    video shows, stop on its `cta` or on `next_video` / `prev_video`. File name from client, date, video title and take number.
    Sound: first try `Recorder` with audio enabled; if the glasses refuse, record `AudioRecord` to a
@@ -58,7 +59,7 @@ One activity, one foreground service, no phone app.
 4. **Foreground service** of type `camera|microphone`, started from the activity while it is visible
    (Android 12 forbids starting a camera or microphone foreground service from the background). It owns the
    recording and the connection so a display timeout does not end the take.
-5. **Controls.** Tap = `repeat`, swipes = page then `next` / `back`, double tap = stop the take and exit.
+5. **Controls.** Tap = `repeat`, swipes = `next` / `back` (the server turns pages first), double tap = stop the take and exit.
 6. **Settings.** Server address and token entered once; not compiled into the APK. rode injects them over
    ADB with a broadcast; Rokid_Claude scans a QR code. Either works; neither is chosen yet.
 
