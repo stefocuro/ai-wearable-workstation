@@ -1,5 +1,8 @@
 # Simulated lens
 
+Two pages: `lens.html` (the teleprompter, described below) and `terminal.html`, served at `/sim/terminal`, which does
+the same for the [voice terminal](../assistant/README.md). The second has a text box instead of a microphone.
+
 `lens.html` is one self-contained page (no dependencies, no build) that listens to the real server and draws the
 current page of the current section the way a monochrome green 480×640 display would: label, the page's lines,
 section N/M, page N/M and video N/M. It draws the lines exactly as the server cut them (`page.lines` in

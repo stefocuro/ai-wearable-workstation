@@ -6,8 +6,16 @@
                           and the current state again every 15 s as a heartbeat
     GET  /sim             the simulated lens page (sim/lens.html); static, no token, holds no data
 
+With PROMPTER_ASSISTANT=claude (or `simulated`, canned answers) it is also a voice terminal:
+
+    POST /ask                      {"text": "..."}: a question, already turned into text
+    GET  /assistant                the answer so far: current page and whole text
+    GET  /assistant/events         Server-Sent Events: an `assistant` event whenever the page changes
+    POST /assistant/cmd/<command>  next | back | first | stop | new | allow | deny
+    GET  /sim/terminal             the simulated lens for the terminal (sim/terminal.html)
+
 The watch (or anything else) sends commands; the glasses listen on /events and draw `page.lines`.
-Every request except /sim needs `Authorization: Bearer $PROMPTER_TOKEN`. It binds to 127.0.0.1 unless
+Every request except the /sim pages needs `Authorization: Bearer $PROMPTER_TOKEN`. It binds to 127.0.0.1 unless
 PROMPTER_HOST says otherwise (for example the machine's Tailscale address). This is plain HTTP: the
 script and the token are readable on any hop that is not itself encrypted, so it refuses to listen on
 every interface unless PROMPTER_ALLOW_ALL_INTERFACES=1.
@@ -27,17 +35,26 @@ import json
 import os
 import re
 import sys
-import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "core"))
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "core"))
+sys.path.insert(0, str(ROOT / "assistant"))
+from adapter import SimulatedAdapter  # noqa: E402
+from broadcast import MAX_LISTENERS, Broadcaster  # noqa: E402
 from prompter import COMMANDS, PAGE_COLS, PAGE_ROWS, Prompter, Shoot  # noqa: E402
+from terminal import COMMANDS as TERMINAL_COMMANDS  # noqa: E402
+from terminal import Terminal, WrongConfirmation  # noqa: E402
 
 HEARTBEAT_SECONDS = 15      # an idle stream gets the current state again this often
 WRITE_TIMEOUT_SECONDS = 10  # a listener that does not take its bytes for this long is dropped
-MAX_LISTENERS = 16
-SIM_PAGE = Path(__file__).resolve().parent.parent / "sim" / "lens.html"
+ANSWER_GAP_SECONDS = 0.1    # an answer arrives in many small pieces: send at most 10 states a second
+MAX_BODY_BYTES = 32 * 1024
+SIM = ROOT / "sim"
+SIM_PAGES = {"/sim": SIM / "lens.html", "/sim/": SIM / "lens.html", "/sim/terminal": SIM / "terminal.html"}
+NO_ASSISTANT = {"error": "no assistant: start the server with PROMPTER_ASSISTANT"}
 
 
 def sim_csp(page: bytes) -> str:
@@ -50,68 +67,25 @@ def sim_csp(page: bytes) -> str:
             "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 
 
-class Listener:
-    """Holds only the newest state. The state is a snapshot, so a reader that falls behind skips
-    the ones in between instead of piling them up in memory."""
-
-    def __init__(self) -> None:
-        self._changed = threading.Condition()
-        self._state: dict | None = None
-
-    def put(self, state: dict) -> None:
-        with self._changed:
-            self._state = state
-            self._changed.notify()
-
-    def get(self, timeout: float) -> dict | None:
-        """The newest state not yet taken, or None if nothing arrives in `timeout` seconds."""
-        with self._changed:
-            if self._state is None:
-                self._changed.wait(timeout)
-            state, self._state = self._state, None
-            return state
-
-    def pending(self) -> int:
-        with self._changed:
-            return 0 if self._state is None else 1
-
-
-class Hub:
+class Hub(Broadcaster):
     """One prompter, many listeners."""
 
     def __init__(self, prompter: Prompter, max_listeners: int = MAX_LISTENERS) -> None:
+        super().__init__(max_listeners)
         self.prompter = prompter
-        self.lock = threading.Lock()
-        self.listeners: set[Listener] = set()
-        self.max_listeners = max_listeners
 
-    def state(self) -> dict:
-        with self.lock:
-            return self.prompter.state()
+    def _snapshot(self) -> dict:
+        return self.prompter.state()
 
     def apply(self, command: str) -> dict:
         with self.lock:
             state = self.prompter.apply(command)
-            for listener in self.listeners:
-                listener.put(state)
+            self._publish(state)
         return state
 
-    def subscribe(self) -> Listener | None:
-        """A listener already holding the current state, or None when the server is full."""
-        listener = Listener()
-        with self.lock:
-            if len(self.listeners) >= self.max_listeners:
-                return None
-            listener.put(self.prompter.state())
-            self.listeners.add(listener)
-        return listener
 
-    def unsubscribe(self, listener: Listener) -> None:
-        with self.lock:
-            self.listeners.discard(listener)
-
-
-def make_handler(hub: Hub, token: str, heartbeat: float = HEARTBEAT_SECONDS, write_timeout: float = WRITE_TIMEOUT_SECONDS):
+def make_handler(hub: Hub, token: str, heartbeat: float = HEARTBEAT_SECONDS, write_timeout: float = WRITE_TIMEOUT_SECONDS,
+                 terminal: Terminal | None = None):
     expected = f"Bearer {token}".encode()
 
     class Handler(BaseHTTPRequestHandler):
@@ -139,9 +113,9 @@ def make_handler(hub: Hub, token: str, heartbeat: float = HEARTBEAT_SECONDS, wri
             self.end_headers()
             self.wfile.write(data)
 
-        def _sim(self) -> None:
+        def _sim(self, page: Path) -> None:
             try:
-                data = SIM_PAGE.read_bytes()
+                data = page.read_bytes()
             except OSError:
                 return self._json(404, {"error": "not found"})
             self.send_response(200)
@@ -156,27 +130,84 @@ def make_handler(hub: Hub, token: str, heartbeat: float = HEARTBEAT_SECONDS, wri
             self.wfile.write(data)
 
         def do_GET(self) -> None:
-            if self.path in ("/sim", "/sim/"):  # exact match: a query string (e.g. ?token=) is a 401
-                return self._sim()
+            if self.path in SIM_PAGES:  # exact match: a query string (e.g. ?token=) is a 401
+                return self._sim(SIM_PAGES[self.path])
             if not self._authorized():
                 return self._json(401, {"error": "unauthorized"})
             if self.path == "/state":
                 return self._json(200, hub.state())
             if self.path == "/events":
-                return self._events()
+                return self._events(hub, "state")
+            if self.path in ("/assistant", "/assistant/events"):
+                if terminal is None:
+                    return self._json(503, NO_ASSISTANT)
+                if self.path == "/assistant":
+                    return self._json(200, terminal.full())
+                return self._events(terminal, "assistant", ANSWER_GAP_SECONDS)
             self._json(404, {"error": "not found"})
+
+        def _body(self) -> dict | None:
+            """The JSON object sent, {} if there is none, or None after answering that it is no good."""
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                length = -1
+            if length < 0 or length > MAX_BODY_BYTES or self.headers.get("Transfer-Encoding"):
+                self.close_connection = True  # the rest of the body is unread: this connection cannot be reused
+                self._json(413, {"error": f"send Content-Length, at most {MAX_BODY_BYTES} bytes"})
+                return None
+            if not length:
+                return {}
+            self.connection.settimeout(write_timeout)
+            try:
+                raw = self.rfile.read(length)
+            except TimeoutError:
+                self.close_connection = True
+                return None
+            self.connection.settimeout(None)
+            try:
+                body = json.loads(raw)
+            except ValueError:
+                body = None
+            if not isinstance(body, dict):
+                self._json(400, {"error": "the body must be a JSON object"})
+                return None
+            return body
 
         def do_POST(self) -> None:
             if not self._authorized():
+                self.close_connection = True  # its body, if any, is left unread
                 return self._json(401, {"error": "unauthorized"})
+            if (body := self._body()) is None:
+                return
+            if self.path == "/ask" or self.path.startswith("/assistant/cmd/"):
+                return self._assistant(body)
             command = self.path.removeprefix("/cmd/")
             if not self.path.startswith("/cmd/") or command not in COMMANDS:
                 return self._json(400, {"error": "unknown command", "commands": list(COMMANDS)})
             self._json(200, hub.apply(command))
 
-        def _events(self) -> None:
+        def _assistant(self, body: dict) -> None:
+            if terminal is None:
+                return self._json(503, NO_ASSISTANT)
+            try:
+                if self.path == "/ask":
+                    text = body.get("text")
+                    if not isinstance(text, str):
+                        return self._json(400, {"error": 'send {"text": "the question"}'})
+                    return self._json(202, terminal.ask(text))
+                command = self.path.removeprefix("/assistant/cmd/")
+                if command not in TERMINAL_COMMANDS:
+                    return self._json(400, {"error": "unknown command", "commands": list(TERMINAL_COMMANDS)})
+                self._json(200, terminal.command(command, body.get("id")))
+            except WrongConfirmation:
+                self._json(409, {"error": "nothing with that id is waiting for an answer"})
+            except ValueError as error:
+                self._json(400, {"error": str(error)})
+
+        def _events(self, source: Broadcaster, event: str, gap: float = 0) -> None:
             # Subscribe first: a command that lands while the headers are being written is not missed.
-            listener = hub.subscribe()
+            listener = source.subscribe()
             if listener is None:
                 return self._json(503, {"error": "too many listeners"})
             try:
@@ -189,16 +220,38 @@ def make_handler(hub: Hub, token: str, heartbeat: float = HEARTBEAT_SECONDS, wri
                 while True:
                     # Nothing new: send the current state again. It doubles as the heartbeat, and it is
                     # an ordinary event, so every client transport sees it.
-                    state = listener.get(heartbeat) or hub.state()
-                    self.wfile.write(f"event: state\ndata: {json.dumps(state, ensure_ascii=False)}\n\n".encode())
+                    state = listener.get(heartbeat) or source.state()
+                    self.wfile.write(f"event: {event}\ndata: {json.dumps(state, ensure_ascii=False)}\n\n".encode())
                     self.wfile.flush()
+                    if gap:
+                        time.sleep(gap)  # whatever changes meanwhile goes out as one state
             except OSError:  # closed, reset, or the write timed out
                 pass
             finally:
-                hub.unsubscribe(listener)
+                source.unsubscribe(listener)
                 self.close_connection = True
 
     return Handler
+
+
+def make_assistant(kind: str, cols: int, rows: int):
+    """The adapter PROMPTER_ASSISTANT names, or None when it is not set."""
+    if not kind:
+        return None
+    if kind == "simulated":
+        return SimulatedAdapter()
+    if kind != "claude":
+        raise ValueError(f"PROMPTER_ASSISTANT is {kind!r}: use 'claude' or 'simulated'")
+    try:
+        from claude import DEFAULT_EFFORT, DEFAULT_MODEL, ClaudeAdapter
+        from mcp_tools import load_config
+    except ImportError as error:
+        raise ValueError(f"{error}. Run: pip install -r assistant/requirements.txt") from None
+    config, instructions = os.environ.get("ASSISTANT_MCP_CONFIG"), os.environ.get("ASSISTANT_INSTRUCTIONS")
+    return ClaudeAdapter(load_config(config) if config else {}, cols=cols, rows=rows,
+                         model=os.environ.get("ASSISTANT_MODEL", DEFAULT_MODEL),
+                         effort=os.environ.get("ASSISTANT_EFFORT", DEFAULT_EFFORT),
+                         instructions=Path(instructions).read_text(encoding="utf-8") if instructions else "")
 
 
 def is_loopback(host: str) -> bool:
@@ -225,9 +278,18 @@ def main() -> None:
         hub = Hub(Prompter(Shoot.load(sys.argv[1]), cols=cols, rows=rows))
     except ValueError as error:
         sys.exit(f"bad shoot file or page size: {error}")
-    server = ThreadingHTTPServer((host, port), make_handler(hub, token))
+    try:
+        assistant = make_assistant(os.environ.get("PROMPTER_ASSISTANT", ""), cols, rows)
+    except (ValueError, OSError) as error:
+        sys.exit(f"cannot set up the assistant: {error}")
+    terminal = None
+    if assistant is not None:
+        assistant.start()
+        terminal = Terminal(assistant, cols=cols, rows=rows)
+    server = ThreadingHTTPServer((host, port), make_handler(hub, token, terminal=terminal))
     server.daemon_threads = True
-    print(f"prompter listening on http://{host}:{port} (pages of {cols} x {rows})")
+    print(f"prompter listening on http://{host}:{port} (pages of {cols} x {rows}, "
+          f"assistant: {assistant.name if assistant else 'none'})")
     if not is_loopback(host):
         print("warning: plain HTTP beyond this machine. The script and the token are readable on any hop "
               "that is not encrypted; use it only over a private, encrypted network.", file=sys.stderr)
@@ -235,6 +297,11 @@ def main() -> None:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
+    finally:
+        if assistant is not None:
+            terminal.command("stop")
+            terminal.wait(5)
+            assistant.close()
 
 
 if __name__ == "__main__":
