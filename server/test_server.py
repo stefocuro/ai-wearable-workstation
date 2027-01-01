@@ -22,9 +22,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "core"))
 sys.path.insert(0, str(ROOT / "server"))
+sys.path.insert(0, str(ROOT / "assistant"))
 
 from prompter import Prompter, Shoot  # noqa: E402
+from adapter import SimulatedAdapter  # noqa: E402
 from server import Hub, make_handler  # noqa: E402
+from terminal import Terminal  # noqa: E402
 
 TOKEN = "test-token-not-a-secret-0123456789"
 SIM_LABEL = "SIMULATION — browser render at 480×640. Not captured from glasses."
@@ -197,6 +200,100 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(self.call("/sim?token=x", token=None)[0], 401)
         self.assertEqual(self.call("/sim/../server/server.py", token=None)[0], 401)
         self.assertEqual(self.call("/sim", method="POST", token=None)[0], 401)
+
+    def test_without_an_assistant_the_terminal_routes_say_so(self):
+        self.assertEqual(self.call("/assistant")[0], 503)
+        self.assertEqual(self.call("/assistant/events")[0], 503)
+        self.assertEqual(self.call("/ask", method="POST")[0], 503)
+        self.assertEqual(self.call("/assistant", token=None)[0], 401)
+
+
+class AssistantTest(unittest.TestCase):
+    """The voice terminal over HTTP, with the canned assistant."""
+
+    def setUp(self):
+        self.terminal = Terminal(SimulatedAdapter(delay=0.005))
+        hub = Hub(Prompter(Shoot.load(ROOT / "core" / "sample-shoot.json")))
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(hub, TOKEN, heartbeat=5, write_timeout=0.5,
+                                                                        terminal=self.terminal))
+        self.httpd.daemon_threads = True
+        self.port = self.httpd.server_address[1]
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+    def call(self, method, path, body=None, token=TOKEN, raw=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            conn.request(method, path, raw if raw is not None else json.dumps(body) if body is not None else None,
+                         {"Authorization": f"Bearer {token}"})
+            response = conn.getresponse()
+            return response.status, json.loads(response.read())
+        finally:
+            conn.close()
+
+    def events(self, until_status):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        conn.request("GET", "/assistant/events", headers={"Authorization": f"Bearer {TOKEN}"})
+        stream, states = conn.getresponse(), []
+        try:
+            while not states or states[-1]["status"] != until_status:
+                line = stream.readline().decode().rstrip("\n")
+                if line.startswith("event:"):
+                    self.assertEqual(line, "event: assistant")
+                elif line:
+                    states.append(json.loads(line.removeprefix("data: ")))
+        finally:
+            stream.close()
+            conn.close()
+        return states
+
+    def test_question_in_answer_out(self):
+        status, state = self.call("POST", "/ask", {"text": "\u00bfqu\u00e9 hay pendiente?"})
+        self.assertEqual((status, state["status"], state["question"]), (202, "thinking", "\u00bfqu\u00e9 hay pendiente?"))
+        states = self.events("done")
+        self.assertIn("answering", [s["status"] for s in states])
+        self.assertNotIn("answer", states[-1])  # the stream carries pages; the whole text is in GET /assistant
+        full = self.call("GET", "/assistant")[1]
+        self.assertIn("No AI is connected", full["answer"])
+        self.assertGreater(full["page"]["of"], 1)
+        self.assertEqual(self.call("POST", "/assistant/cmd/next")[1]["page"]["index"], 2)
+
+    def test_permission_over_http(self):
+        self.call("POST", "/ask", {"text": "add a task"})
+        confirm = self.events("confirm")[-1]["confirm"]
+        self.assertEqual(self.call("POST", "/assistant/cmd/allow")[0], 409)
+        self.assertEqual(self.call("POST", "/assistant/cmd/allow", {"id": "zzz"})[0], 409)
+        self.assertEqual(self.call("POST", "/assistant/cmd/allow", {"id": confirm["id"]})[0], 200)
+        self.assertIn("you allowed it", " ".join(self.events("done")[-1]["page"]["lines"]))
+
+    def test_bad_requests(self):
+        for raw in ("not json", "[]", '"x"', "{}", '{"text": 5}', '{"text": " "}', '{"text": "' + "x" * 4001 + '"}'):
+            self.assertEqual(self.call("POST", "/ask", raw=raw)[0], 400, raw[:20])
+        self.assertEqual(self.call("POST", "/ask", raw="x" * 40000)[0], 413)
+        self.assertEqual(self.call("POST", "/assistant/cmd/jump")[0], 400)
+        self.assertEqual(self.call("POST", "/ask", {"text": "x"}, token="wrong")[0], 401)
+        self.assertEqual(self.terminal.state()["turn"], 0)
+
+    def test_a_body_that_never_arrives_does_not_hold_the_server(self):
+        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as half:
+            half.sendall(f"POST /ask HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {TOKEN}\r\nContent-Length: 50\r\n\r\n{{".encode())
+            self.assertEqual(half.recv(100), b"")  # dropped after the write timeout
+
+    def test_terminal_page_follows_the_same_rules_as_the_lens_page(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        conn.request("GET", "/sim/terminal")
+        response = conn.getresponse()
+        page = response.read().decode()
+        conn.close()
+        self.assertEqual(response.status, 200)
+        self.assertNotIn("unsafe", response.headers["Content-Security-Policy"])
+        self.assertIn(SIM_LABEL, page)
+        for banned in ("localStorage", "sessionStorage", "document.cookie", "location.search", "location.hash", "new EventSource", "innerHTML"):
+            self.assertNotIn(banned, page)
+        self.assertNotRegex(page, r"""<[^>]+\s(style|on\w+)=""")
 
 
 if __name__ == "__main__":

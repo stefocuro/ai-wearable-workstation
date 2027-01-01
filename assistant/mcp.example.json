@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "calendar": {
+      "command": "python3",
+      "args": ["/path/to/your/calendar_server.py"],
+      "env": {"CALENDAR_TOKEN": "${CALENDAR_TOKEN}"},
+      "allow": ["list_events"]
+    },
+    "clients": {
+      "url": "http://127.0.0.1:9000/mcp",
+      "headers": {"Authorization": "Bearer ${CLIENTS_TOKEN}"},
+      "allow": ["find_client", "list_pending"]
+    }
+  }
+}

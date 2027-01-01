@@ -1,0 +1,3 @@
+# Only for PROMPTER_ASSISTANT=claude. The server and the simulated assistant need nothing installed.
+anthropic>=2.25,<3
+mcp>=2.4,<3
